@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>3D WebXR Block Builder</title>
+    <style>
+        body, html {
+            margin: 0; padding: 0; overflow: hidden;
+            width: 100%; height: 100%;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            user-select: none; background-color: #000;
+        }
+        canvas { display: block; width: 100%; height: 100%; }
+
+        /* HUD & UI Layer */
+        #ui {
+            position: absolute; top: 10px; left: 10px;
+            display: flex; gap: 10px; z-index: 10; flex-wrap: wrap;
+        }
+        .btn {
+            background: rgba(0,0,0,0.6); color: white; border: 2px solid #fff;
+            padding: 8px 16px; cursor: pointer; font-weight: bold; border-radius: 4px;
+        }
+        .btn:hover, .btn.active { background: #1976D2; }
+        #toggle-action { background: #1976D2; }
+
+        /* Crosshair for Play Mode */
+        #crosshair {
+            position: absolute; top: 50%; left: 50%;
+            width: 10px; height: 10px;
+            transform: translate(-50%, -50%);
+            border: 2px solid white; border-radius: 50%;
+            pointer-events: none; display: none; z-index: 10;
+        }
+
+        /* Settings Menu Overlay */
+        #settings-menu {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.75); display: none;
+            flex-direction: column; justify-content: center; align-items: center;
+            color: white; z-index: 20; gap: 15px;
+        }
+        .menu-card {
+            background: #222; padding: 20px; border-radius: 8px;
+            border: 1px solid #444; display: flex; flex-direction: column; gap: 10px;
+        }
+        .switch { display: flex; justify-content: space-between; gap: 40px; align-items: center; }
+
+        /* Mobile Controls */
+        #mobile-controls { display: none; position: absolute; bottom: 20px; width: 100%; left: 0; pointer-events: none; z-index: 10; }
+        #joystick-zone { position: absolute; bottom: 20px; left: 20px; width: 100px; height: 100px; background: rgba(255,255,255,0.2); border-radius: 50%; pointer-events: auto; }
+        #joystick-knob { width: 40px; height: 40px; background: #fff; border-radius: 50%; position: absolute; top: 30px; left: 30px; }
+        #mobile-jump { position: absolute; bottom: 20px; right: 20px; width: 70px; height: 70px; background: rgba(255,255,255,0.4); border-radius: 50%; display: flex; justify-content: center; align-items: center; font-weight: bold; color: white; pointer-events: auto; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/utils/BufferGeometryUtils.js"></script>
+</head>
+<body>
+
+    <div id="ui">
+        <button class="btn" id="btn-playtest">Play Mode</button>
+        <button class="btn" id="toggle-view">View: 3D</button>
+        <button class="btn" id="toggle-action">Action: Build</button>
+        <button class="btn active" id="btn-grass" onclick="selectBlock('grass')">Grass</button>
+        <button class="btn" id="btn-stone" onclick="selectBlock('stone')">Stone</button>
+        <button class="btn" id="btn-wood" onclick="selectBlock('wood')">Wood</button>
+        <button class="btn" id="btn-tnt" onclick="selectBlock('tnt')">TNT</button>
+        <button class="btn" id="btn-pad" onclick="selectBlock('pad')">Launch Pad</button>
+    </div>
+
+    <div id="crosshair"></div>
+
+    <div id="settings-menu">
+        <div class="menu-card">
+            <h2>Game Paused</h2>
+            <div class="switch"><label>Shaders & Shadows</label><input type="checkbox" id="cfg-shaders" checked></div>
+            <div class="switch"><label>HD Textures</label><input type="checkbox" id="cfg-textures" checked></div>
+            <div class="switch"><label>Smooth Hand Animation</label><input type="checkbox" id="cfg-hand" checked></div>
+            <div class="switch"><label>Physics Engine</label><input type="checkbox" id="cfg-physics" checked></div>
+            <br>
+            <button class="btn" id="btn-resume">Resume</button>
+            <button class="btn" id="btn-exit" style="background:#D32F2F;">Exit to Builder</button>
+        </div>
+    </div>
+
+    <div id="mobile-controls">
+        <div id="joystick-zone"><div id="joystick-knob"></div></div>
+        <div id="mobile-jump">JUMP</div>
+    </div>
+
+    <script>
+        // --- Core Engine Options Matrix ---
+        const config = { shaders: true, textures: true, smoothHand: true, physics: true };
+
+        // --- Render Setup ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87CEEB);
+        scene.fog = new THREE.FogExp2(0x87CEEB, 0.015);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        
+        // ENABLE WEBXR SUPPORT
+        renderer.xr.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        // Standard stub fallback for VR button if helper script is absent
+        if (THREE.VRButton) {
+            document.body.appendChild(THREE.VRButton.createButton(renderer));
+        }
+
+        // --- Illumination Array ---
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+        scene.add(ambientLight);
+        
+        const sunLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        sunLight.position.set(15, 40, 20);
+        sunLight.castShadow = true;
+        sunLight.shadow.mapSize.width = 1024;
+        sunLight.shadow.mapSize.height = 1024;
+        sunLight.shadow.camera.near = 0.5;
+        sunLight.shadow.camera.far = 100;
+        const d = 20;
+        sunLight.shadow.camera.left = -d; sunLight.shadow.camera.right = d;
+        sunLight.shadow.camera.top = d; sunLight.shadow.camera.bottom = -d;
+        scene.add(sunLight);
+
+        let gameState = 'build'; 
+        let is3DBuildView = true;
+        
+        const buildCamera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        let buildAngle = Math.PI / 4;
+        
+        // Wrap play camera in a user rig group for clean VR displacement/movement
+        const playerRig = new THREE.Group();
+        const playCamera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        playerRig.add(playCamera);
+        scene.add(playerRig);
+
+        // --- Procedural Canvas Texture Engine ---
+        function generateNoiseTexture(baseColorHex, noiseOpacity, scale=16) {
+            const canvas = document.createElement('canvas');
+            canvas.width = scale; canvas.height = scale;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = baseColorHex; ctx.fillRect(0, 0, scale, scale);
+            
+            for (let x=0; x<scale; x++) {
+                for (let y=0; y<scale; y++) {
+                    if (Math.random() > 0.4) {
+                        ctx.fillStyle = `rgba(0,0,0,${Math.random() * noiseOpacity})`;
+                        ctx.fillRect(x, y, 1, 1);
+                    }
+                }
+            }
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.magFilter = THREE.NearestFilter;
+            texture.minFilter = THREE.NearestFilter;
+            return texture;
+        }
+
+        const texPacks = {
+            flat: {
+                grass: new THREE.MeshLambertMaterial({ color: 0x5cc443 }),
+                stone: new THREE.MeshLambertMaterial({ color: 0x7a7a7a }),
+                wood: new THREE.MeshLambertMaterial({ color: 0x8B5A2B }),
+                tnt: new THREE.MeshLambertMaterial({ color: 0xcc3333 }),
+                pad: new THREE.MeshLambertMaterial({ color: 0x00e5ff })
+            },
+            real: {
+                grass: new THREE.MeshStandardMaterial({ map: generateNoiseTexture('#4CAF50', 0.15), roughness: 0.9 }),
+                stone: new THREE.MeshStandardMaterial({ map: generateNoiseTexture('#757575', 0.25), roughness: 0.8 }),
+                wood: new THREE.MeshStandardMaterial({ map: generateNoiseTexture('#5D4037', 0.2), roughness: 0.85 }),
+                tnt: new THREE.MeshStandardMaterial({ map: generateNoiseTexture('#D32F2F', 0.3), roughness: 0.7 }),
+                pad: new THREE.MeshStandardMaterial({ map: generateNoiseTexture('#00E5FF', 0.4), emissive: 0x006677, roughness: 0.2 })
+            }
+        };
+
+        const geo = new THREE.BoxGeometry(1, 1, 1);
+        const padGeo = new THREE.BoxGeometry(1, 0.2, 1);
+        const lineMat = new THREE.LineBasicMaterial({ color: 0x111111, linewidth: 1 });
+        const gridSize = 20;
+        const blocks = {};
+
+        const gridHelper = new THREE.GridHelper(gridSize, gridSize, 0x000000, 0x444444);
+        gridHelper.position.y = -0.5;
+        scene.add(gridHelper);
+
+        // --- Screen Play/Flat Arm Hand Model Assembly ---
+        const handGroup = new THREE.Group();
+        const handMat = new THREE.MeshStandardMaterial({ color: 0x1E88E5, roughness: 0.5 });
+        const handMesh = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.75), handMat);
+        handMesh.castShadow = true;
+        handMesh.position.set(0.35, -0.35, -0.6);
+        handMesh.rotation.set(-0.1, -0.2, 0.05);
+        handGroup.add(handMesh);
+        playCamera.add(handGroup);
+
+        // --- VR Controllers Build Setup ---
+        const vrHands = [];
+        function createVRHandMesh() {
+            const vrHandGroup = new THREE.Group();
+            const boxHand = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.15, 0.3), handMat);
+            boxHand.castShadow = true;
+            boxHand.position.set(0, 0, -0.05);
+            vrHandGroup.add(boxHand);
+            return vrHandGroup;
+        }
+
+        for (let i = 0; i <= 1; i++) {
+            const controller = renderer.xr.getController(i);
+            const handMeshInstance = createVRHandMesh();
+            controller.add(handMeshInstance);
+            playerRig.add(controller);
+            vrHands.push({ controller, mesh: handMeshInstance });
+            
+            controller.addEventListener('selectstart', () => {
+                handleInteractionRay(controller);
+            });
+        }
+
+        function getActiveMat(type) {
+            return config.textures ? texPacks.real[type] : texPacks.flat[type];
+        }
+
+        function createBlock(x, y, z, type) {
+            const key = `${x},${y},${z}`;
+            if (blocks[key]) return;
+
+            const targetGeo = (type === 'pad') ? padGeo : geo;
+            const mesh = new THREE.Mesh(targetGeo, getActiveMat(type));
+            mesh.position.set(x + 0.5, type === 'pad' ? y - 0.4 : y, z + 0.5);
+            
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(targetGeo), lineMat));
+            
+            scene.add(mesh);
+            blocks[key] = { mesh, type, x, y, z };
+        }
+
+        function removeBlock(x, y, z) {
+            const key = `${x},${y},${z}`;
+            if (blocks[key]) {
+                if (config.physics) spawnBlockParticles(blocks[key].mesh.position, blocks[key].type);
+                scene.remove(blocks[key].mesh);
+                delete blocks[key];
+            }
+        }
+
+        // Map generation loop
+        for(let x = -gridSize/2; x < gridSize/2; x++) {
+            for(let z = -gridSize/2; z < gridSize/2; z++) {
+                createBlock(x, 0, z, 'grass');
+            }
+        }
+        createBlock(2, 1, -2, 'tnt');
+        createBlock(-3, 1, -1, 'pad');
+
+        // --- Physics Mod Particles Engine ---
+        let particles = [];
+        function spawnBlockParticles(pos, type) {
+            const partCount = 8;
+            const pGeo = new THREE.BoxGeometry(0.2, 0.2, 0.2);
+            const mat = getActiveMat(type);
+            
+            for(let i=0; i<partCount; i++) {
+                const pMesh = new THREE.Mesh(pGeo, mat);
+                pMesh.position.copy(pos).add(new THREE.Vector3((Math.random()-0.5)*0.5, (Math.random()-0.5)*0.5, (Math.random()-0.5)*0.5));
+                scene.add(pMesh);
+                particles.push({
+                    mesh: pMesh,
+                    vel: new THREE.Vector3((Math.random()-0.5)*0.15, Math.random()*0.2, (Math.random()-0.5)*0.15),
+                    life: 1.0
+                });
+            }
+        }
+
+        // --- Entity AI Engine (Mobs System) ---
+        const mobs = [];
+        function spawnMob(x, z, behaviorType) {
+            const color = behaviorType === 'hostile' ? 0x2e7d32 : 0xf48fb1;
+            const mobMat = new THREE.MeshStandardMaterial({ color: color, roughness: 0.8 });
+            const body = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.9, 0.6), mobMat);
+            body.castShadow = true; body.receiveShadow = true;
+            body.position.set(x, 1, z);
+            scene.add(body);
+            mobs.push({ mesh: body, type: behaviorType, vel: new THREE.Vector3(), timer: 0 });
+        }
+        
+        spawnMob(4, 4, 'passive');
+        spawnMob(-4, -4, 'hostile');
+
+        // --- Controls Framework ---
+        let yaw = 0, pitch = 0;
+        let playerVel = new THREE.Vector3();
+        let canJump = false;
+        let bobTimer = 0;
+        let armActionTime = 0;
+        let armSwinging = false;
+        const keys = {};
+
+        let moveJoystickVector = new THREE.Vector2();
+        let isMobileTouch = false;
+
+        window.addEventListener('keydown', (e) => { keys[e.code] = true; });
+        window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+        let lastTouchX = 0, lastTouchY = 0;
+        window.addEventListener('touchstart', (e) => {
+            isMobileTouch = true;
+            if (e.target.tagName === 'CANVAS' && gameState === 'play') {
+                lastTouchX = e.touches[0].clientX;
+                lastTouchY = e.touches[0].clientY;
+            }
+        }, {passive: true});
+
+        window.addEventListener('touchmove', (e) => {
+            if (gameState !== 'play' || e.target.tagName !== 'CANVAS') return;
+            let touch = e.touches[0];
+            let deltaX = touch.clientX - lastTouchX;
+            let deltaY = touch.clientY - lastTouchY;
+            lastTouchX = touch.clientX;
+            lastTouchY = touch.clientY;
+
+            yaw -= deltaX * 0.005;
+            pitch -= deltaY * 0.005;
+            pitch = Math.max(-Math.PI/2.2, Math.min(Math.PI/2.2, pitch));
+            playCamera.rotation.set(pitch, yaw, 0, 'YXZ');
+        }, {passive: true});
+
+        document.addEventListener('mousemove', (e) => {
+            if (gameState === 'play' && document.pointerLockElement === document.body) {
+                yaw -= e.movementX * 0.0025; pitch -= e.movementY * 0.0025;
+                pitch = Math.max(-Math.PI/2.2, Math.min(Math.PI/2.2, pitch));
+                playCamera.rotation.set(pitch, yaw, 0, 'YXZ');
+            }
+        });
+
+        const menuOverlay = document.getElementById('settings-menu');
+
+        document.addEventListener('pointerlockchange', () => {
+            if (document.pointerLockElement !== document.body && gameState === 'play' && !isMobileTouch) {
+                menuOverlay.style.display = 'flex';
+            }
+        });
+
+        function isCollidingAt(x, y, z) {
+            if (!config.physics) return false;
+            const r = 0.35, h = 1.6;
+            const minX = Math.floor(x - r), maxX = Math.floor(x + r);
+            const minY = Math.floor(y), maxY = Math.floor(y + h);
+            const minZ = Math.floor(z - r), maxZ = Math.floor(z + r);
+
+            for (let bx = minX; bx <= maxX; bx++) {
+                for (let by = minY; by <= maxY; by++) {
+                    for (let bz = minZ; bz <= maxZ; bz++) {
+                        if (by < 0) return true;
+                        const target = blocks[`${bx},${by},${bz}`];
+                        if (target && target.type !== 'pad') return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        document.getElementById('btn-playtest').addEventListener('click', () => {
+            gameState = 'play';
+            document.getElementById('ui').style.display = 'none';
+            
+            if(isMobileTouch) {
+                document.getElementById('mobile-controls').style.display = 'block';
+            } else {
+                document.getElementById('crosshair').style.display = 'block';
+                document.body.requestPointerLock();
+            }
+            
+            playerRig.position.set(0, 2, 5);
+            playCamera.position.set(0, 0, 0);
+            playerVel.set(0,0,0); yaw = 0; pitch = 0;
+            playCamera.rotation.set(0,0,0);
+        });
+
+        document.getElementById('btn-resume').addEventListener('click', () => {
+            if(!isMobileTouch) document.body.requestPointerLock();
+            menuOverlay.style.display = 'none';
+        });
+
+        document.getElementById('btn-exit').addEventListener('click', () => {
+            gameState = 'build';
+            menuOverlay.style.display = 'none';
+            document.getElementById('ui').style.display = 'flex';
+            document.getElementById('crosshair').style.display = 'none';
+            document.getElementById('mobile-controls').style.display = 'none';
+        });
+
+        const joystickZone = document.getElementById('joystick-zone');
+        const joystickKnob = document.getElementById('joystick-knob');
+        joystickZone.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            const btr = joystickZone.getBoundingClientRect();
+            const centerX = btr.left + btr.width/2;
+            const centerY = btr.top + btr.height/2;
+            let touch = e.touches[0];
+            
+            let dx = touch.clientX - centerX;
+            let dy = touch.clientY - centerY;
+            let dist = Math.sqrt(dx*dx + dy*dy);
+            let maxRadius = btr.width / 2;
+            
+            if(dist > maxRadius) { dx *= maxRadius/dist; dy *= maxRadius/dist; dist = maxRadius; }
+            
+            joystickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+            moveJoystickVector.set(dx / maxRadius, dy / maxRadius);
+        });
+
+        joystickZone.addEventListener('touchend', () => {
+            joystickKnob.style.transform = `translate(0px, 0px)`;
+            moveJoystickVector.set(0, 0);
+        });
+
+        document.getElementById('mobile-jump').addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            if (canJump) { playerVel.y = 0.22; canJump = false; }
+        });
+
+        function syncSettings() {
+            config.shaders = document.getElementById('cfg-shaders').checked;
+            config.textures = document.getElementById('cfg-textures').checked;
+            config.smoothHand = document.getElementById('cfg-hand').checked;
+            config.physics = document.getElementById('cfg-physics').checked;
+
+            sunLight.castShadow = config.shaders;
+            ambientLight.intensity = config.shaders ? 0.3 : 0.7;
+            scene.fog = config.shaders ? new THREE.FogExp2(0x87CEEB, 0.015) : null;
+
+            Object.values(blocks).forEach(b => { b.mesh.material = getActiveMat(b.type); });
+            mobs.forEach(m => { m.mesh.material.needsUpdate = true; });
+        }
+        document.querySelectorAll('.switch input').forEach(el => el.addEventListener('change', syncSettings));
+
+        let currentBlock = 'grass';
+        let currentAction = 'build';
+
+        window.selectBlock = function(type) {
+            currentBlock = type;
+            document.querySelectorAll('.block-btn').forEach(b => b.classList.remove('active'));
+            const matchedBtn = document.getElementById(`btn-${type}`);
+            if(matchedBtn) matchedBtn.classList.add('active');
+        };
+
+        document.getElementById('toggle-action').addEventListener('click', () => {
+            currentAction = currentAction === 'build' ? 'destroy' : 'build';
+            document.getElementById('toggle-action').innerText = `Action: ${currentAction.charAt(0).toUpperCase() + currentAction.slice(1)}`;
+            document.getElementById('toggle-action').style.background = currentAction === 'build' ? '#1976D2' : '#D32F2F';
+        });
+
+        document.getElementById('toggle-view').addEventListener('click', () => {
+            is3DBuildView = !is3DBuildView;
+            document.getElementById('toggle-view').innerText = is3DBuildView ? "View: 3D" : "View: 2D";
+        });
+
+        function handleInteractionRay(originSource) {
+            const raycaster = new THREE.Raycaster();
+            
+            if (originSource instanceof THREE.Camera) {
+                raycaster.setFromCamera(new THREE.Vector2(0,0), originSource);
+            } else {
+                const tempMatrix = new THREE.Matrix4();
+                tempMatrix.identity().extractRotation(originSource.matrixWorld);
+                raycaster.ray.origin.setFromMatrixPosition(originSource.matrixWorld);
+                raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+            }
+
+            const targets = Object.values(blocks).map(b => b.mesh);
+            const intersects = raycaster.intersectObjects(targets);
+
+            if (intersects.length > 0 && intersects[0].distance < 4.5) {
+                const hitObj = intersects[0].object;
+                const bx = Math.floor(hitObj.position.x), by = Math.round(hitObj.position.y), bz = Math.floor(hitObj.position.z);
+                const bData = blocks[`${bx},${by},${bz}`];
+
+                if (currentAction === 'destroy' || renderer.xr.isPresenting) {
+                    if (bData && bData.type === 'tnt') {
+                        hitObj.material = new THREE.MeshBasicMaterial({color: 0xffffff});
+                        setTimeout(() => {
+                            removeBlock(bx, by, bz);
+                            for (let dx=-1; dx<=1; dx++) {
+                                for(let dy=-1; dy<=1; dy++) {
+                                    for(let dz=-1; dz<=1; dz++) {
+                                        if (Math.random() > 0.3) removeBlock(bx+dx, by+dy, bz+dz);
+                                    }
+                                }
+                            }
+                        }, 300);
+                    } else {
+                        removeBlock(bx, by, bz);
+                    }
+                } else if (currentAction === 'build') {
+                    const p = new THREE.Vector3().copy(hitObj.position).add(intersects[0].face.normal);
+                    const nbx = Math.floor(p.x), nby = Math.round(p.y), nbz = Math.floor(p.z);
+                    createBlock(nbx, nby, nbz, currentBlock);
+                }
+            }
+        }
+
+        window.addEventListener('pointerdown', (e) => {
+            if (e.target.tagName !== 'CANVAS' || menuOverlay.style.display === 'flex') return;
+
+            if (gameState === 'build') {
+                const mouse = new THREE.Vector2((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+                const raycaster = new THREE.Raycaster();
+                raycaster.setFromCamera(mouse, buildCamera);
+                const targets = Object.values(blocks).map(b => b.mesh).concat([gridHelper]);
+                const intersects = raycaster.intersectObjects(targets);
+
+                if (intersects.length > 0) {
+                    const hit = intersects[0];
+                    let p = new THREE.Vector3();
+                    if (currentAction === 'build') {
+                        if (hit.object === gridHelper) { p.copy(hit.point).y += 0.1; }
+                        else { p.copy(hit.object.position).add(hit.face.normal); }
+                        const bx = Math.floor(p.x), by = Math.round(p.y), bz = Math.floor(p.z);
+                        if (by >= 0 && by < 10 && bx >= -gridSize/2 && bx < gridSize/2 && bz >= -gridSize/2 && bz < gridSize/2) {
+                            createBlock(bx, by, bz, currentBlock);
+                        }
+                    } else if (hit.object !== gridHelper) {
+                        removeBlock(Math.floor(hit.object.position.x), Math.round(hit.object.position.y), Math.floor(hit.object.position.z));
+                    }
+                }
+            } 
+            else if (gameState === 'play' && (document.pointerLockElement === document.body || isMobileTouch)) {
+                armSwinging = true; armActionTime = 0;
+                handleInteractionRay(playCamera);
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            buildCamera.aspect = window.innerWidth / window.innerHeight; buildCamera.updateProjectionMatrix();
+            playCamera.aspect = window.innerWidth / window.innerHeight; playCamera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // FIXED WEBXR SAFE LOOP EXPLICIT CAMERA SELECTOR
+        renderer.setAnimationLoop(() => {
+            // 1. Particles Processing
+            for (let i = particles.length - 1; i >= 0; i--) {
+                let p = particles[i];
+                p.vel.y -= 0.01;
+                p.mesh.position.add(p.vel);
+                p.life -= 0.02;
+                p.mesh.scale.setScalar(p.life);
+                if (p.mesh.position.y < 0) p.vel.y *= -0.4;
+                if (p.life <= 0) {
+                    scene.remove(p.mesh);
+                    particles.splice(i, 1);
+                }
+            }
+
+            // 2. Mobs Tick
+            mobs.forEach(m => {
+                m.timer += 0.016;
+                m.vel.y -= 0.01;
+                m.mesh.position.y += m.vel.y;
+                if (m.mesh.position.y < 0.5) { m.mesh.position.y = 0.5; m.vel.y = 0; }
+
+                if (m.type === 'hostile' && gameState === 'play') {
+                    let diff = new THREE.Vector3().copy(playerRig.position).sub(m.mesh.position);
+                    diff.y = 0;
+                    if (diff.length() < 12) {
+                        diff.normalize().multiplyScalar(0.04);
+                        m.mesh.position.add(diff);
+                        m.mesh.lookAt(playerRig.position.x, m.mesh.position.y, playerRig.position.z);
+                    }
+                } else {
+                    if (m.timer > 2.0) {
+                        m.timer = 0;
+                        m.randDir = new THREE.Vector3((Math.random()-0.5)*0.03, 0, (Math.random()-0.5)*0.03);
+                        if (Math.random() > 0.7 && m.mesh.position.y <= 0.52) m.vel.y = 0.15;
+                    }
+                    if (m.randDir) m.mesh.position.add(m.randDir);
+                }
+            });
+
+            // 3. Movement & Render Pass
+            if (gameState === 'build') {
+                if (is3DBuildView) {
+                    if (keys['ArrowLeft'] || keys['KeyA']) buildAngle -= 0.04;
+                    if (keys['ArrowRight'] || keys['KeyD']) buildAngle += 0.04;
+                    buildCamera.position.set(Math.cos(buildAngle) * 16, 12, Math.sin(buildAngle) * 16);
+                    buildCamera.lookAt(0, 1, 0);
+                } else {
+                    buildCamera.position.set(0, 20, 0); buildCamera.lookAt(0, 0, 0);
+                }
+                renderer.render(scene, buildCamera);
+            } 
+            else if (gameState === 'play') {
+                if (menuOverlay.style.display !== 'flex') {
+                    playerVel.y -= 0.014;
+                    playerRig.position.y += playerVel.y;
+                    
+                    if (isCollidingAt(playerRig.position.x, playerRig.position.y - 1.6, playerRig.position.z)) {
+                        if (playerVel.y < 0) {
+                            playerRig.position.y = Math.ceil(playerRig.position.y - 1.6) + 1.6;
+                            canJump = true;
+                        }
+                        playerVel.y = 0;
+                    }
+
+                    let move = new THREE.Vector3();
+                    if (keys['KeyW']) move.z -= 1; if (keys['KeyS']) move.z += 1;
+                    if (keys['KeyA']) move.x -= 1; if (keys['KeyD']) move.x += 1;
+
+                    if(isMobileTouch && moveJoystickVector.length() > 0) {
+                        move.x = moveJoystickVector.x;
+                        move.z = moveJoystickVector.y;
+                    }
+
+                    if (move.length() > 0) {
+                        if(!isMobileTouch) move.normalize();
+                        move.multiplyScalar(0.09).applyEuler(new THREE.Euler(0, yaw, 0));
+                        
+                        const oldX = playerRig.position.x; playerRig.position.x += move.x;
+                        if (isCollidingAt(playerRig.position.x, playerRig.position.y - 1.5, playerRig.position.z)) playerRig.position.x = oldX;
+
+                        const oldZ = playerRig.position.z; playerRig.position.z += move.z;
+                        if (isCollidingAt(playerRig.position.x, playerRig.position.y - 1.5, playerRig.position.z)) playerRig.position.z = oldZ;
+
+                        bobTimer += 0.22;
+                    }
+
+                    if (keys['Space'] && canJump) { playerVel.y = 0.22; canJump = false; }
+
+                    const padBlock = blocks[`${Math.floor(playerRig.position.x)},${Math.round(playerRig.position.y - 1.7)},${Math.floor(playerRig.position.z)}`];
+                    if (padBlock && padBlock.type === 'pad') playerVel.y = 0.55;
+
+                    if (!renderer.xr.isPresenting) {
+                        handGroup.visible = true;
+                        if (config.smoothHand) {
+                            if (armSwinging) {
+                                armActionTime += 0.08;
+                                let t = armActionTime;
+                                let swingZ = -0.6 - Math.sin(t * Math.PI) * 0.4;
+                                let swingX = 0.35 - Math.sin(t * Math.PI) * 0.15;
+                                handMesh.position.set(swingX, -0.35 + Math.sin(t * Math.PI)*0.1, swingZ);
+                                if (t >= 1.0) { armSwinging = false; armActionTime = 0; }
+                            } else {
+                                handMesh.position.y = -0.35 + Math.sin(bobTimer) * 0.02;
+                                handMesh.position.x = 0.35 + Math.cos(bobTimer) * 0.01;
+                                handMesh.position.z = -0.6;
+                            }
+                        } else {
+                            if (armSwinging) {
+                                handMesh.position.z = -0.9; armActionTime += 1;
+                                if (armActionTime > 6) { armSwinging = false; armActionTime = 0; }
+                            } else {
+                                handMesh.position.set(0.35, -0.35, -0.6);
+                            }
+                        }
+                    } else {
+                        handGroup.visible = false;
+                    }
+                }
+                renderer.render(scene, playCamera);
+            }
+        });
+    </script>
+</body>
+</html>
